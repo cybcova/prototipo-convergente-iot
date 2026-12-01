@@ -116,4 +116,136 @@ static_assert(neverBoth(), "nunca ambos encendidos");
 // ---- Pines pedidos ----
 static_assert(GREEN_PIN == 18 && RED_PIN == 19 && ON_MS == 2000, "pines y duracion");
 
+// =====================================================================================
+// Control MANUAL (tópico led/command) y convivencia con los pulsos
+// =====================================================================================
+template <size_t N> constexpr Manual M(const char (&s)[N]) {
+  uint8_t b[16] = {};
+  for (size_t i = 0; i + 1 < N; i++) b[i] = static_cast<uint8_t>(s[i]);
+  return parseManual(b, N - 1);
+}
+
+// ---- Parseo: exacto por longitud/contenido, sin distinguir mayúsculas ----
+static_assert(COMMAND_IGNORE_CASE, "comandos manuales sin distinguir mayusculas");
+static_assert(M("red") == Manual::RED && M("green") == Manual::GREEN && M("none") == Manual::NONE, "minusculas");
+static_assert(M("RED") == Manual::RED && M("Green") == Manual::GREEN && M("NoNe") == Manual::NONE, "otras mayusculas");
+static_assert(M("re") == Manual::INVALID && M("redd") == Manual::INVALID && M("gree") == Manual::INVALID, "prefijos/extras");
+static_assert(M("greens") == Manual::INVALID && M("non") == Manual::INVALID && M("nonee") == Manual::INVALID, "mas prefijos/extras");
+static_assert(M("red\n") == Manual::INVALID && M(" red") == Manual::INVALID && M("red ") == Manual::INVALID, "sin espacios ni saltos");
+static_assert(M("true") == Manual::INVALID && M("false") == Manual::INVALID, "los pulsos no son comandos manuales");
+static_assert(M("blue") == Manual::INVALID && M("off") == Manual::INVALID && M("") == Manual::INVALID, "otros valores");
+static_assert(parseManual(nullptr, 3) == Manual::INVALID, "puntero nulo");
+// ...y los comandos manuales no son pulsos
+static_assert(P("red") == Cmd::INVALID && P("none") == Cmd::INVALID, "red/none no son pulsos");
+// La longitud manda, no el NUL: "red" seguido de basura fuera de la longitud se acepta; dentro, no
+constexpr bool manualNoNul() {
+  const uint8_t a[6] = {'r', 'e', 'd', 'X', 'Y', 'Z'};
+  const uint8_t b[6] = {'r', 'e', 'd', 0, 0, 0};
+  return parseManual(a, 3) == Manual::RED && parseManual(b, 4) == Manual::INVALID && parseManual(a, 6) == Manual::INVALID;
+}
+static_assert(manualNoNul(), "longitud manda en manual");
+// Los pulsos siguen siendo estrictos en minúsculas aunque los manuales no lo sean
+static_assert(P("TRUE") == Cmd::INVALID && P("FALSE") == Cmd::INVALID, "pulsos siguen estrictos");
+
+// ---- Manual: estados ----
+constexpr bool manualStates() {
+  Controller c;
+  if (!c.applyManual(Manual::RED) || !c.redOn() || c.greenOn()) return false;
+  if (!c.applyManual(Manual::GREEN) || !c.greenOn() || c.redOn()) return false;
+  if (!c.applyManual(Manual::NONE) || c.greenOn() || c.redOn()) return false;
+  return !c.applyManual(Manual::INVALID) && !c.greenOn() && !c.redOn();
+}
+static_assert(manualStates(), "red/green/none");
+
+// Un comando manual NO caduca a los 2 s ni mucho después (ni al desbordar millis())
+constexpr bool manualSticky() {
+  Controller c;
+  c.applyManual(Manual::RED);
+  const uint32_t times[8] = {0u, 1999u, 2000u, 2001u, 60000u, 600000u, 0xFFFFFFFFu, 5u};
+  for (uint32_t t : times) {
+    if (c.update(t) || !c.redOn()) return false;
+  }
+  Controller g;
+  g.applyManual(Manual::GREEN);
+  return !g.update(2000) && g.greenOn() && !g.pulseActive();
+}
+static_assert(manualSticky(), "manual sin apagado automatico");
+
+// ---- El temporizador de un pulso anterior NO apaga un LED activado manualmente ----
+constexpr bool manualCancelsPulse() {
+  Controller c;
+  c.apply(Cmd::TRUE_, 0);                 // pulso verde desde t=0
+  c.applyManual(Manual::RED);             // t~1900: manual rojo prevalece
+  if (!c.redOn() || c.greenOn() || c.pulseActive()) return false;
+  if (c.update(2000) || !c.redOn()) return false;       // el pulso anterior ya no apaga nada
+  if (c.update(5000) || !c.redOn()) return false;
+  // manual NONE durante un pulso: apaga y cancela el temporizador
+  Controller d;
+  d.apply(Cmd::FALSE_, 100);
+  d.applyManual(Manual::NONE);
+  if (d.greenOn() || d.redOn() || d.pulseActive()) return false;
+  return !d.update(5000);                  // no hay "apagado" posterior (ya estaba apagado)
+}
+static_assert(manualCancelsPulse(), "manual prevalece sobre el temporizador anterior");
+
+// ---- Un pulso posterior sustituye a lo manual y termina con ambos apagados (comportamiento actual de los pulsos) ----
+constexpr bool pulseAfterManual() {
+  Controller c;
+  c.applyManual(Manual::RED);
+  c.apply(Cmd::TRUE_, 10000);              // llega true: verde 2 s
+  if (!c.greenOn() || c.redOn() || !c.pulseActive()) return false;
+  if (c.update(11999) || !c.greenOn()) return false;
+  if (!c.update(12000) || c.greenOn() || c.redOn()) return false;   // termina en OFF, no vuelve a rojo
+  return true;
+}
+static_assert(pulseAfterManual(), "pulso posterior sustituye a lo manual");
+
+// ---- Reinicio de pulsos: comportamiento previo intacto ----
+constexpr bool pulseRestartStillWorks() {
+  Controller c;
+  c.apply(Cmd::TRUE_, 0);
+  c.apply(Cmd::FALSE_, 1500);
+  return c.redOn() && !c.update(3499) && c.update(3500) && !c.redOn();
+}
+static_assert(pulseRestartStillWorks(), "reinicio de pulsos intacto");
+
+// ---- Inválido no cambia nada (ni manual ni pulso) ----
+constexpr bool invalidNoChange() {
+  Controller c;
+  c.applyManual(Manual::GREEN);
+  c.apply(Cmd::INVALID, 50);
+  c.applyManual(Manual::INVALID);
+  return c.greenOn() && !c.redOn() && !c.pulseActive();
+}
+static_assert(invalidNoChange(), "invalidos no cambian el estado");
+
+// ---- Nombre del estado FÍSICO (lo que se publica) ----
+constexpr bool cmpName(const char *a, const char *b) { size_t i = 0; for (; a[i] && b[i]; i++) if (a[i] != b[i]) return false; return a[i] == b[i]; }
+static_assert(cmpName(physicalName(true, false), "green"), "green");
+static_assert(cmpName(physicalName(false, true), "red"), "red");
+static_assert(cmpName(physicalName(false, false), "none"), "none");
+
+// El nombre publicado se deriva de los GPIO aplicados, para toda secuencia mezclada de órdenes
+constexpr bool physicalMatchesController() {
+  Controller c;
+  uint32_t t = 0;
+  const int seq[9] = {1, 2, 3, 4, 5, 0, 1, 3, 5};   // 1/2 = pulso true/false; 3/4/5 = manual red/green/none; 0 = tiempo
+  for (int op : seq) {
+    if (op == 1) c.apply(Cmd::TRUE_, t);
+    else if (op == 2) c.apply(Cmd::FALSE_, t);
+    else if (op == 3) c.applyManual(Manual::RED);
+    else if (op == 4) c.applyManual(Manual::GREEN);
+    else if (op == 5) c.applyManual(Manual::NONE);
+    else t += 2500;
+    c.update(t);
+    if (c.greenOn() && c.redOn()) return false;
+    const char *n = physicalName(c.greenOn(), c.redOn());
+    const bool ok = c.greenOn() ? cmpName(n, "green") : c.redOn() ? cmpName(n, "red") : cmpName(n, "none");
+    if (!ok) return false;
+    t += 100;
+  }
+  return true;
+}
+static_assert(physicalMatchesController(), "estado publicado = estado fisico");
+
 int main() { return 0; }

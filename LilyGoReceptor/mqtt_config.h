@@ -29,6 +29,13 @@ constexpr char MQTT_TOPIC_EVENTS[] = "iot/prototipo-convergente/rfid/events";
 // Debe ser distinto del de publicación (el firmware no debe recibir sus propios eventos).
 constexpr char MQTT_TOPIC_RESPONSE[] = "iot/prototipo-convergente/response";
 
+// ---------- Control manual de LEDs desde Node-RED (independiente de los tópicos anteriores) ----------
+// COMANDOS (entrada): "red" | "green" | "none" en texto plano.  ESTADO (salida, retenido): "red" | "green" | "none".
+// El estado se publica a partir de lo aplicado a los GPIO, no de la orden recibida. No se suscribe al tópico de
+// estado (evita eco).
+constexpr char MQTT_TOPIC_LED_COMMAND[] = "iot/prototipo-convergente/led/command";
+constexpr char MQTT_TOPIC_LED_STATE[]   = "iot/prototipo-convergente/led/state";
+
 // ---------- Hardware del módem (idéntico al ejemplo, T-SIM7070G) ----------
 constexpr int MODEM_PWR_PIN = 4;
 constexpr int MODEM_UART_RX = 26;   // GPIO26 <- TX del módem

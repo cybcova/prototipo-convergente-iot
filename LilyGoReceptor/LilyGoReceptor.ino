@@ -19,6 +19,12 @@
 // Ver DISENO_MQTT_RFID.md. Reparto de trabajo:
 //   loop()     -> UART del coordinador (Serial2): recibe, valida, muestra, ENCOLA y responde ACK. Nunca espera al módem.
 //   mqttTask   -> ÚNICO que toca el módem (Serial1) y MQTT: enciende/inicializa, conecta/reconecta y publica la cola.
+// LEDs (GPIO18 verde, GPIO19 rojo): "true"/"false" en response = pulso de 2 s; "red"/"green"/"none" en led/command =
+// control manual sin caducidad; el estado físico se publica (retenido) en led/state. Ver DISENO_MQTT_RFID.md §11-12.
+// SMS (nuevo): un "false" válido en response genera una alerta SMS (ACCESO NO AUTORIZADO) al número de sms_config.h.
+//   REGLA SIMULADA: hoy ese booleano viene de un servicio aleatorio de demostración; se sustituirá por una decisión real.
+//   Interruptor general: SMS_ALERTS_ENABLED en sms_config.h (false = ningún SMS aunque haya número configurado).
+//   Se envía desde mqttTask (único dueño del módem) con TinyGSM sendSMS(); "aceptado" por el módem NO garantiza entrega.
 // SEMÁNTICA: el ACK al coordinador significa "línea UART recibida y válida". NO significa publicado en MQTT.
 //            publish() de PubSubClient (QoS 0) devuelve true al escribir en el socket; tampoco es ACK del broker.
 
@@ -33,6 +39,16 @@
 #include "rfid_json.h"
 #include "mqtt_rx.h"
 #include "led_control.h"
+#include "sms_config.h"
+#include "sms_alert.h"
+
+// Interruptor general (sms_config.h: SMS_ALERTS_ENABLED). Con false NO se encola ni se envía ningún SMS y el número
+// se conserva sin comprobarse. Con true el número se valida al COMPILAR (E.164): vacío o mal formado = error.
+static_assert(smsalert::configValid(SMS_ALERTS_ENABLED, ALERT_PHONE_NUMBER),
+              "SMS_ALERTS_ENABLED=true en sms_config.h exige un ALERT_PHONE_NUMBER valido: formato E.164, p. ej. \"+525500000000\" "
+              "(sin espacios ni guiones); esta vacio o mal formado");
+// true solo si el interruptor esta activado Y el numero es valido (el static_assert garantiza lo segundo).
+constexpr bool SMS_ENABLED = smsalert::mayAlert(SMS_ALERTS_ENABLED, ALERT_PHONE_NUMBER);
 
 #define RX_PIN 32  // desde TX (GPIO10) del C6
 #define TX_PIN 33  // hacia RX (GPIO11) del C6 (solo ACK)
@@ -111,13 +127,21 @@ static void showEvent(const tracelink::Event &e, const char *linkState) {
 }
 
 // =====================================================================================
-// LEDs controlados por MQTT ("true"/"false" en iot/prototipo-convergente/response)
+// LEDs: pulsos ("true"/"false" en response) y control MANUAL ("red"/"green"/"none" en led/command)
 // =====================================================================================
-// El callback MQTT (corre en mqttTask, que puede quedar minutos esperando red) NO controla el tiempo:
-// solo deposita la orden en una cola. loop() (cada ~1 ms) es el ÚNICO dueño de los GPIO y del millis().
+// El callback MQTT (corre en mqttTask, que puede quedar minutos esperando red) NO controla el tiempo ni los GPIO:
+// solo valida y deposita la orden en una cola. loop() (cada ~1 ms) es el ÚNICO dueño de los GPIO, del millis()
+// y de ledctl::Controller. Gana la última orden válida; una orden manual cancela el temporizador de un pulso.
+//
+// Estado FÍSICO publicado en led/state: lo escribe ledWrite() (lo realmente aplicado a los GPIO) y lo lee mqttTask.
+// ledAppliedMask se escribe ANTES de incrementar ledStateVersion; mqttTask lee primero la versión y luego la máscara
+// (si la máscara es más nueva que la versión, solo se vuelve a publicar el mismo estado: inofensivo).
+enum LedOp : uint8_t { OP_PULSE_TRUE = 1, OP_PULSE_FALSE = 2, OP_MANUAL_RED = 3, OP_MANUAL_GREEN = 4, OP_MANUAL_NONE = 5 };
 static QueueHandle_t ledQueue = nullptr;
 static ledctl::Controller leds;
-static volatile uint32_t ledQueueFull = 0;
+static volatile uint32_t ledQueueFull = 0, ledIgnored = 0;
+static volatile uint8_t ledAppliedMask = 0;      // bit0 = GPIO18 (verde) en HIGH, bit1 = GPIO19 (rojo) en HIGH
+static volatile uint32_t ledStateVersion = 0;    // +1 en cada orden válida aplicada y en cada apagado por temporizador
 
 static void ledWrite(bool green, bool red) {
   // Primero se apaga lo que debe apagarse y después se enciende: nunca ambos encendidos, ni un instante.
@@ -125,25 +149,43 @@ static void ledWrite(bool green, bool red) {
   if (!red) digitalWrite(ledctl::RED_PIN, LOW);
   if (green) digitalWrite(ledctl::GREEN_PIN, HIGH);
   if (red) digitalWrite(ledctl::RED_PIN, HIGH);
+  ledAppliedMask = static_cast<uint8_t>((green ? 1 : 0) | (red ? 2 : 0));   // lo aplicado a los GPIO
+  ledStateVersion = ledStateVersion + 1;                                    // avisa a mqttTask para publicar
+}
+
+// Encola una orden (desde el callback MQTT). Nunca bloquea.
+static void ledPost(uint8_t raw) {   // uint8_t y no LedOp: el generador de prototipos de Arduino los pone antes del enum
+  if (ledQueue == nullptr || xQueueSend(ledQueue, &raw, 0) != pdTRUE) {
+    ledQueueFull = ledQueueFull + 1;
+    Serial.println("[LED] AVISO: cola de ordenes llena; mensaje no aplicado");
+  }
 }
 
 static void ledPoll() {
   uint8_t raw;
   while (ledQueue != nullptr && xQueueReceive(ledQueue, &raw, 0) == pdTRUE) {
-    const ledctl::Cmd cmd = static_cast<ledctl::Cmd>(raw);
-    if (leds.apply(cmd, millis())) {          // válida: cambia de LED y reinicia los 2 s
-      ledWrite(leds.greenOn(), leds.redOn());
-      Serial.printf("[LED] Valor recibido: %s -> LED %s (GPIO%d) encendido %lu ms, LED %s apagado\n",
-                    cmd == ledctl::Cmd::TRUE_ ? "true" : "false",
-                    cmd == ledctl::Cmd::TRUE_ ? "VERDE" : "ROJO",
-                    cmd == ledctl::Cmd::TRUE_ ? ledctl::GREEN_PIN : ledctl::RED_PIN,
-                    (unsigned long)ledctl::ON_MS,
-                    cmd == ledctl::Cmd::TRUE_ ? "rojo" : "verde");
+    const uint32_t now = millis();
+    bool applied = false;
+    switch (static_cast<LedOp>(raw)) {
+      case OP_PULSE_TRUE:   applied = leds.apply(ledctl::Cmd::TRUE_, now); break;       // verde 2 s
+      case OP_PULSE_FALSE:  applied = leds.apply(ledctl::Cmd::FALSE_, now); break;      // rojo 2 s
+      case OP_MANUAL_RED:   applied = leds.applyManual(ledctl::Manual::RED); break;     // sin caducidad
+      case OP_MANUAL_GREEN: applied = leds.applyManual(ledctl::Manual::GREEN); break;
+      case OP_MANUAL_NONE:  applied = leds.applyManual(ledctl::Manual::NONE); break;
     }
+    if (!applied) continue;
+    ledWrite(leds.greenOn(), leds.redOn());
+    const bool pulse = (raw == OP_PULSE_TRUE || raw == OP_PULSE_FALSE);
+    Serial.printf("[LED] %s -> GPIO%d(verde)=%s GPIO%d(rojo)=%s | estado fisico: %s%s\n",
+                  raw == OP_PULSE_TRUE ? "Pulso 'true'" : raw == OP_PULSE_FALSE ? "Pulso 'false'" :
+                  raw == OP_MANUAL_RED ? "Comando manual 'red'" : raw == OP_MANUAL_GREEN ? "Comando manual 'green'" : "Comando manual 'none'",
+                  ledctl::GREEN_PIN, leds.greenOn() ? "HIGH" : "LOW", ledctl::RED_PIN, leds.redOn() ? "HIGH" : "LOW",
+                  ledctl::physicalName(leds.greenOn(), leds.redOn()),
+                  pulse ? " (se apaga en 2000 ms)" : " (sin limite de tiempo)");
   }
-  if (leds.update(millis())) {                // se cumplieron los 2 s: ambos apagados
+  if (leds.update(millis())) {                // se cumplieron los 2 s de un PULSO: ambos apagados
     ledWrite(false, false);
-    Serial.println("[LED] 2000 ms cumplidos: ambos LEDs apagados");
+    Serial.println("[LED] 2000 ms cumplidos: ambos LEDs apagados | estado fisico: none");
   }
 }
 
@@ -252,6 +294,145 @@ static bool mqttConnect() {
   return true;
 }
 
+// =====================================================================================
+// Alerta SMS por ACCESO NO AUTORIZADO (REGLA SIMULADA: el booleano de response es aleatorio hoy)
+// =====================================================================================
+// - Solo un "false" VÁLIDO en response genera alerta; "true" e inválidos NO.
+// - El callback MQTT solo ENCOLA (smsRequestAlert); el envío lo hace processSms() desde mqttTask, que es el ÚNICO
+//   contexto que usa el módem: no hay acceso concurrente. loop() (UART/LED) nunca espera al SMS.
+// - Intervalo de protección: SMS_MIN_INTERVAL_MS entre SMS; las alertas intermedias se omiten y se cuentan.
+// - El EPC es la HEURÍSTICA "última lectura RFID reciente": la respuesta no trae identificador del tag.
+// - Para sendSMS() se usa TinyGSM tal cual (CMGF=1, CSCS="GSM", CMGS, espera OK hasta 60 s): acepta = el módem
+//   respondió OK; NO prueba que el teléfono lo recibiera.
+static tracelink::Event lastEvt;          // última lectura RFID válida recibida por UART (protegida por pMutex)
+static uint32_t lastEvtAtMs = 0;
+static bool haveLastEvt = false;
+
+static void lastEvtSet(const tracelink::Event &e) {
+  if (pMutex == nullptr) return;
+  xSemaphoreTake(pMutex, portMAX_DELAY);
+  lastEvt = e;
+  lastEvtAtMs = millis();
+  haveLastEvt = true;
+  xSemaphoreGive(pMutex);
+}
+
+static bool lastEvtGet(tracelink::Event &e, uint32_t &ageMs) {
+  if (pMutex == nullptr) return false;
+  xSemaphoreTake(pMutex, portMAX_DELAY);
+  const bool ok = haveLastEvt;
+  if (ok) {
+    e = lastEvt;
+    ageMs = static_cast<uint32_t>(millis() - lastEvtAtMs);
+  }
+  xSemaphoreGive(pMutex);
+  return ok;
+}
+
+static QueueHandle_t smsQueue = nullptr;   // alertas pendientes de enviar (4 como máximo; el limitador permite 1 por intervalo)
+static smsalert::AlertLimiter smsLimiter;  // solo se usa desde mqttTask (callback + processSms)
+// Un solo escritor cada contador (mqttTask).
+static volatile uint32_t smsAlertsSeen = 0, smsRequested = 0, smsSuppressed = 0, smsAccepted = 0, smsFailed = 0,
+                         smsExpired = 0, smsDropped = 0;
+static uint8_t smsAttempt = 0;
+static uint32_t smsNextTryMs = 0;
+
+// Se llama desde el callback MQTT cuando llegó un "false" VÁLIDO. No bloquea: solo decide y encola.
+static void smsRequestAlert() {
+  smsAlertsSeen = smsAlertsSeen + 1;
+  const uint32_t now = millis();
+  // decide(): con el interruptor apagado devuelve NOT_ACTIVE SIN tocar el limitador ni la cola.
+  const smsalert::Decision d = smsalert::decide(SMS_ALERTS_ENABLED, ALERT_PHONE_NUMBER, smsLimiter, now, SMS_MIN_INTERVAL_MS);
+  if (d == smsalert::Decision::NOT_ACTIVE) {
+    Serial.println("[SMS] Alerta recibida, pero las alertas SMS estan DESACTIVADAS (SMS_ALERTS_ENABLED=false en sms_config.h): no se encola ni se envia");
+    return;
+  }
+  if (d == smsalert::Decision::SUPPRESSED) {
+    smsSuppressed = smsSuppressed + 1;
+    Serial.printf("[SMS] Alerta OMITIDA por intervalo de proteccion (proximo SMS posible en %lu s; omitidas pendientes de informar: %lu)\n",
+                  (unsigned long)(smsLimiter.remainingMs(now, SMS_MIN_INTERVAL_MS) / 1000), (unsigned long)smsLimiter.suppressed());
+    return;
+  }
+  smsalert::Request r{};
+  r.requestedMs = now;
+  r.suppressed = smsLimiter.takeSuppressed();
+  tracelink::Event e;
+  uint32_t ageMs = 0;
+  if (lastEvtGet(e, ageMs) && ageMs <= SMS_EPC_MAX_AGE_MS) {   // lectura reciente: se asocia (heurística)
+    r.epcKnown = true;
+    r.epcLen = e.epcLen;
+    memcpy(r.epc, e.epc, e.epcLen);
+    r.epcAgeMs = ageMs;
+    r.simulated = e.simulated;
+  }
+  if (smsQueue == nullptr || xQueueSend(smsQueue, &r, 0) != pdTRUE) {
+    smsDropped = smsDropped + 1;
+    Serial.println("[SMS] AVISO: cola de alertas llena; alerta descartada");
+    return;
+  }
+  smsRequested = smsRequested + 1;
+  Serial.printf("[SMS] Alerta encolada (EPC %s); se envia sin bloquear UART/MQTT\n", r.epcKnown ? "asociado" : "no disponible");
+}
+
+// Envía la alerta pendiente. SOLO desde mqttTask (dueño del módem). Bloquea esa tarea hasta ~60 s como máximo
+// (UART, LEDs y la recepción RFID siguen en loop()). Un único reintento tras SMS_RETRY_PAUSE_MS si falla.
+static void processSms() {
+  if (!SMS_ENABLED || smsQueue == nullptr) return;   // interruptor apagado: nunca se ejecuta un envio
+  smsalert::Request r;
+  if (xQueuePeek(smsQueue, &r, 0) != pdTRUE) return;
+  const uint32_t now = millis();
+
+  if (static_cast<uint32_t>(now - r.requestedMs) > SMS_REQUEST_MAX_AGE_MS) {   // alerta vieja: ya no es útil
+    xQueueReceive(smsQueue, &r, 0);
+    smsExpired = smsExpired + 1;
+    smsAttempt = 0;
+    Serial.println("[SMS] Alerta DESCARTADA por antigua (no se pudo enviar a tiempo)");
+    return;
+  }
+  if (smsAttempt > 0 && static_cast<int32_t>(now - smsNextTryMs) < 0) return;   // pausa entre intentos
+
+  // Fecha/hora SOLO si el reloj del módem está sincronizado con la red (AT+CCLK?); si no, se omite.
+  char dt[40];
+  bool haveDt = false;
+  {
+    String clk = modem.getGSMDateTime(DATE_FULL);
+    haveDt = smsalert::formatClock(clk.c_str(), dt, sizeof(dt));
+  }
+  char text[200];
+  const size_t n = smsalert::buildText(r, haveDt ? dt : nullptr, text, sizeof(text));
+  char masked[32];
+  smsalert::maskPhone(ALERT_PHONE_NUMBER, masked, sizeof(masked));   // el número es un dato personal: nunca completo en logs
+
+  smsAttempt++;
+  Serial.printf("[SMS] Intentando enviar (intento %u) a %s: %u caracteres, fecha/hora del modem: %s\n",
+                (unsigned)smsAttempt, masked, (unsigned)n, haveDt ? "disponible" : "no disponible (se omite)");
+  Serial.println(text);
+
+  const uint32_t t0 = millis();
+  const bool ok = (n > 0) && modem.sendSMS(String(ALERT_PHONE_NUMBER), String(text));
+  const uint32_t dur = static_cast<uint32_t>(millis() - t0);
+
+  if (ok) {
+    smsAccepted = smsAccepted + 1;
+    xQueueReceive(smsQueue, &r, 0);
+    smsAttempt = 0;
+    Serial.printf("[SMS] ACEPTADO por el modem en %lu ms (el modem respondio OK; NO garantiza que el telefono lo haya recibido)\n", (unsigned long)dur);
+  } else {
+    smsFailed = smsFailed + 1;
+    if (smsAttempt >= 2) {
+      xQueueReceive(smsQueue, &r, 0);
+      smsAttempt = 0;
+      Serial.printf("[SMS] FALLO definitivo tras 2 intentos (%lu ms); alerta descartada\n", (unsigned long)dur);
+    } else {
+      smsNextTryMs = millis() + SMS_RETRY_PAUSE_MS;
+      Serial.printf("[SMS] FALLO (%lu ms); se reintenta en %lu s\n", (unsigned long)dur, (unsigned long)(SMS_RETRY_PAUSE_MS / 1000));
+    }
+  }
+  if (dur > 20000UL) {   // el keepalive de PubSubClient es de 15 s: el broker cierra tras ~22 s sin tráfico
+    Serial.printf("[SMS] AVISO: el envio bloqueo el modem %lu ms; MQTT puede haberse desconectado por keepalive y se reconecta solo\n", (unsigned long)dur);
+  }
+}
+
 // ---- Recepción MQTT: callback de PubSubClient ----
 // Se ejecuta DENTRO de mqtt.loop() (en mqttTask), nunca en loop(): no puede retrasar la UART ni el RFID.
 // Solo IMPRIME. Un mensaje recibido NO es un evento RFID: no se encola ni se republica. El payload no
@@ -285,33 +466,82 @@ static void onMqttMessage(char *topic, uint8_t *payload, unsigned int length) {
     Serial.println();
   }
 
-  // Control de LEDs: comparación exacta por longitud y contenido. Cualquier otro payload se ignora
-  // (no cambia LEDs ni reinicia el temporizador). Aquí solo se encola la orden; loop() la ejecuta.
-  const ledctl::Cmd cmd = ledctl::parse(payload, length);
-  if (cmd == ledctl::Cmd::INVALID) {
-    Serial.println("[LED] Mensaje ignorado: no es exactamente 'true' ni 'false' (LEDs sin cambios)");
-  } else {
-    const uint8_t raw = static_cast<uint8_t>(cmd);
-    if (ledQueue == nullptr || xQueueSend(ledQueue, &raw, 0) != pdTRUE) {
-      ledQueueFull = ledQueueFull + 1;
-      Serial.println("[LED] AVISO: cola de ordenes llena; mensaje no aplicado");
+  // Despacho POR TÓPICO (cada uno con su propia semántica; no se mezclan):
+  //   response    : "true"/"false" -> pulso de 2 s (comparación exacta, minúsculas)
+  //   led/command : "red"/"green"/"none" -> control manual sin caducidad (exacto, sin distinguir mayúsculas)
+  // Cualquier otro payload, o un tópico inesperado, se ignora: no cambia GPIO, ni temporizador, ni estado publicado.
+  // Aquí solo se valida y se encola; loop() ejecuta la orden.
+  if (strcmp(topic, MQTT_TOPIC_RESPONSE) == 0) {
+    const ledctl::Cmd cmd = ledctl::parse(payload, length);
+    if (cmd == ledctl::Cmd::INVALID) {
+      ledIgnored = ledIgnored + 1;
+      Serial.println("[LED] Mensaje ignorado: no es exactamente 'true' ni 'false' (LEDs sin cambios)");
+    } else {
+      ledPost(cmd == ledctl::Cmd::TRUE_ ? OP_PULSE_TRUE : OP_PULSE_FALSE);
+      // REGLA DE NEGOCIO SIMULADA: hoy este booleano proviene de un servicio aleatorio de demostración. Un "false"
+      // VÁLIDO se interpreta como RFID NO AUTORIZADO y genera alerta SMS; "true" no. Se sustituirá por una decisión
+      // real de autorización. Los mensajes inválidos nunca llegan aquí (cmd == INVALID se ignora arriba).
+      if (cmd == ledctl::Cmd::FALSE_) smsRequestAlert();
     }
+  } else if (strcmp(topic, MQTT_TOPIC_LED_COMMAND) == 0) {
+    const ledctl::Manual m = ledctl::parseManual(payload, length);
+    if (m == ledctl::Manual::INVALID) {
+      ledIgnored = ledIgnored + 1;
+      Serial.println("[LED] Comando ignorado: debe ser exactamente red, green o none (LEDs y estado sin cambios)");
+    } else {
+      ledPost(m == ledctl::Manual::RED ? OP_MANUAL_RED : m == ledctl::Manual::GREEN ? OP_MANUAL_GREEN : OP_MANUAL_NONE);
+    }
+  } else {
+    Serial.println("[LED] Mensaje en un topico no esperado: ignorado");
   }
 }
 
-// Se suscribe al tópico de respuesta. QoS 0. true = SUBSCRIBE escrito en el socket (PubSubClient no
-// expone el SUBACK, así que no confirma que el broker aceptó la suscripción).
-static bool subscribeResponse() {
-  if (mqtt.subscribe(MQTT_TOPIC_RESPONSE)) {
-    mqttSubscribed = true;
+// Se suscribe a los DOS tópicos de entrada (response y led/command), QoS 0. true = SUBSCRIBE escrito en el
+// socket (PubSubClient no expone el SUBACK, así que no confirma que el broker aceptó la suscripción).
+// No se suscribe al tópico de estado (evita eco).
+static bool subscribeOne(const char *topic) {
+  if (mqtt.subscribe(topic)) {
     mqttSubscribeOk = mqttSubscribeOk + 1;
-    Serial.printf("[MQTT] Suscrito a %s\n", MQTT_TOPIC_RESPONSE);
+    Serial.printf("[MQTT] Suscrito a %s\n", topic);
     return true;
   }
-  mqttSubscribed = false;
   mqttSubscribeFail = mqttSubscribeFail + 1;
-  Serial.printf("[MQTT] Fallo al suscribirse a %s (se reintenta)\n", MQTT_TOPIC_RESPONSE);
+  Serial.printf("[MQTT] Fallo al suscribirse a %s (se reintenta)\n", topic);
   return false;
+}
+
+static bool subscribeInputs() {
+  const bool a = subscribeOne(MQTT_TOPIC_RESPONSE);
+  const bool b = subscribeOne(MQTT_TOPIC_LED_COMMAND);
+  mqttSubscribed = a && b;
+  return mqttSubscribed;
+}
+
+// ---- Estado FÍSICO de los LEDs -> led/state ("red" | "green" | "none", retenido, QoS 0) ----
+// Publica lo aplicado a los GPIO (no la orden recibida) en cada orden válida, en cada apagado por temporizador y
+// tras CADA (re)conexión (resincroniza Node-RED). Si falla, reintenta cada 1 s sin bloquear.
+// publish() true = escrito en el socket; no hay confirmación del broker (QoS 0).
+static bool ledStateResync = true;               // true = publicar el estado actual en cuanto haya conexión
+static uint32_t ledStatePublishedVersion = 0;
+static volatile uint32_t ledStatePublished = 0, ledStatePublishFail = 0;
+
+static void publishLedState() {
+  static uint32_t nextTryMs = 0;
+  const uint32_t v = ledStateVersion;            // primero la versión...
+  if (!ledStateResync && v == ledStatePublishedVersion) return;
+  if (static_cast<int32_t>(millis() - nextTryMs) < 0) return;   // espera tras un fallo
+  const uint8_t mask = ledAppliedMask;           // ...y después la máscara
+  const char *txt = ledctl::physicalName((mask & 1) != 0, (mask & 2) != 0);
+  if (mqtt.publish(MQTT_TOPIC_LED_STATE, txt, true)) {   // retain=true: Node-RED recupera el último estado al suscribirse
+    ledStatePublishedVersion = v;
+    ledStateResync = false;
+    ledStatePublished = ledStatePublished + 1;
+    Serial.printf("[LED] Estado publicado: %s (retenido) -> %s\n", txt, MQTT_TOPIC_LED_STATE);
+  } else {
+    ledStatePublishFail = ledStatePublishFail + 1;
+    nextTryMs = millis() + 1000;
+    Serial.println("[LED] No se pudo publicar el estado (se reintenta)");
+  }
 }
 
 // Publica lo pendiente en orden. Un evento solo sale de la cola cuando publish() devolvió true.
@@ -376,7 +606,7 @@ static void mqttTask(void *) {
   modem.setPreferredMode(3);  // LTE-M > NB-IoT > GSM
 
   mqtt.setServer(MQTT_BROKER, MQTT_PORT);
-  mqtt.setCallback(onMqttMessage);   // recepción de MQTT_TOPIC_RESPONSE (se procesa dentro de mqtt.loop())
+  mqtt.setCallback(onMqttMessage);   // recepción de response y led/command (se procesa dentro de mqtt.loop())
   if (!mqtt.setBufferSize(MQTT_BUFFER_BYTES)) Serial.println("[MQTT] ERROR: setBufferSize fallo; las publicaciones fallaran");
   // La red, los datos y MQTT se conectan/reconectan en el bucle, como en el ejemplo.
 
@@ -391,6 +621,9 @@ static void mqttTask(void *) {
       if (!modem.waitForNetwork(NETWORK_WAIT_MS, true)) continue;
       identificarTecnologiaRed();
     }
+
+    // SMS: solo necesita registro en la red (no APN ni MQTT). Mismo hilo que el módem: sin acceso concurrente.
+    processSms();
 
     // 2) Datos (IP)
     if (!modem.isGprsConnected()) {
@@ -409,12 +642,13 @@ static void mqttTask(void *) {
     if (!mqtt.connected()) {
       mqttPhase = PH_NO_MQTT;
       mqttSubscribed = false;   // la sesión es "clean": al reconectar hay que volver a suscribirse
+      ledStateResync = true;    // y publicar de nuevo el estado actual de los LEDs para resincronizar Node-RED
       uint32_t t = millis();
       if (t - lastReconnectAttempt > MQTT_RETRY_MS) {
         lastReconnectAttempt = t;
         if (mqttConnect()) {
           lastReconnectAttempt = 0;
-          subscribeResponse();   // en CADA conexión/reconexión, justo después de conectar
+          subscribeInputs();     // en CADA conexión/reconexión, justo después de conectar (ambos tópicos)
         }
       }
       vTaskDelay(pdMS_TO_TICKS(100));
@@ -426,10 +660,11 @@ static void mqttTask(void *) {
     static uint32_t lastSubAttempt = 0;
     if (!mqttSubscribed && millis() - lastSubAttempt > MQTT_RETRY_MS) {
       lastSubAttempt = millis();
-      subscribeResponse();
+      subscribeInputs();
     }
     mqtt.loop();   // procesa keepalive y mensajes entrantes (onMqttMessage); no bloquea loop() (UART)
     publishPending();
+    publishLedState();   // estado físico de los LEDs (si cambió o si hay que resincronizar)
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -481,6 +716,7 @@ static void handleLine(const char *line, size_t n) {
   haveSeq = true;
 
   showEvent(e, state);
+  lastEvtSet(e);   // para asociar el EPC a una posible alerta SMS (heurística por cercanía en el tiempo)
 
   // Publicación MQTT: aquí solo se ENCOLA (no bloquea); mqttTask publica cuando hay conexión.
   if (linkDuplicate) {
@@ -553,6 +789,19 @@ void setup() {
   lastByteMs = millis();
   lastStats = millis();
 
+  smsQueue = xQueueCreate(4, sizeof(smsalert::Request));
+  if (SMS_ENABLED) {
+    char masked[32];
+    smsalert::maskPhone(ALERT_PHONE_NUMBER, masked, sizeof(masked));
+    Serial.printf("[SMS] Alertas SMS: ACTIVADAS hacia %s (intervalo minimo %lu s) | REGLA SIMULADA (booleano aleatorio)\n",
+                  masked, (unsigned long)(SMS_MIN_INTERVAL_MS / 1000));
+  } else {
+    char masked[32];
+    smsalert::maskPhone(ALERT_PHONE_NUMBER, masked, sizeof(masked));   // numero conservado; solo enmascarado en logs
+    Serial.printf("[SMS] Alertas SMS: DESACTIVADAS (SMS_ALERTS_ENABLED=false en sms_config.h) | no se encolara ni enviara ningun SMS | destinatario %s\n",
+                  ALERT_PHONE_NUMBER[0] != '\0' ? masked : "sin configurar");
+  }
+
   // MQTT en su propia tarea: toda espera del módem/red queda fuera de loop() (UART).
   pMutex = xSemaphoreCreateMutex();
   if (pMutex == nullptr) {
@@ -580,9 +829,16 @@ void loop() {
       Serial.printf("[ESTADISTICAS MQTT] estado=%s | publicados=%lu | pendientes=%u | descartados_cola=%lu | fallos_publish=%lu | abandonados=%lu | dup_enlace_no_publicados=%lu\n",
                     phaseName(mqttPhase), (unsigned long)mqttPublished, (unsigned)pendCount(), (unsigned long)pendDropped,
                     (unsigned long)mqttPublishFail, (unsigned long)mqttGaveUp, (unsigned long)mqttDupSkipped);
-      Serial.printf("[ESTADISTICAS MQTT RX] suscrito=%s a %s | recibidos=%lu (binarios=%lu) | suscripciones ok=%lu fallo=%lu\n",
-                    mqttSubscribed ? "si" : "no", MQTT_TOPIC_RESPONSE, (unsigned long)mqttRxCount,
+      Serial.printf("[ESTADISTICAS MQTT RX] suscrito=%s (response + led/command) | recibidos=%lu (binarios=%lu) | suscripciones ok=%lu fallo=%lu\n",
+                    mqttSubscribed ? "si" : "no", (unsigned long)mqttRxCount,
                     (unsigned long)mqttRxBinary, (unsigned long)mqttSubscribeOk, (unsigned long)mqttSubscribeFail);
+      Serial.printf("[ESTADISTICAS LED] estado fisico=%s | estados publicados=%lu (fallos=%lu) | ordenes ignoradas=%lu | cola llena=%lu\n",
+                    ledctl::physicalName((ledAppliedMask & 1) != 0, (ledAppliedMask & 2) != 0), (unsigned long)ledStatePublished,
+                    (unsigned long)ledStatePublishFail, (unsigned long)ledIgnored, (unsigned long)ledQueueFull);
+      Serial.printf("[ESTADISTICAS SMS] %s | alertas false=%lu | encoladas=%lu | omitidas por intervalo=%lu | ACEPTADOS por el modem=%lu | fallos=%lu | caducadas=%lu | descartadas=%lu\n",
+                    SMS_ENABLED ? "activado" : "desactivado", (unsigned long)smsAlertsSeen, (unsigned long)smsRequested,
+                    (unsigned long)smsSuppressed, (unsigned long)smsAccepted, (unsigned long)smsFailed,
+                    (unsigned long)smsExpired, (unsigned long)smsDropped);
     }
   }
   delay(1);

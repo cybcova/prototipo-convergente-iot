@@ -146,3 +146,79 @@ Estado: implementado y compilado; **no probado con LEDs ni con el broker**.
 - Salida: `[LED] Valor recibido: true -> LED VERDE (GPIO18) encendido 2000 ms, LED rojo apagado` y `[LED] 2000 ms cumplidos: ambos LEDs apagados`.
 - Lógica en `LilyGoReceptor/led_control.h` (pura, probada con `static_assert` en `tests/led_control_selftest.cpp`).
 - Seguridad: el broker es público; **cualquiera que publique `true`/`false` en ese tópico encenderá los LEDs**. Aceptable para indicadores; no para controlar nada crítico sin autenticación.
+
+---
+
+## 12. Control manual de LEDs desde Node-RED (`led/command` → `led/state`)
+
+Estado: implementado y compilado; **no probado con LEDs ni con el broker**.
+
+### Tópicos (independientes de los anteriores)
+| Tópico | Dirección | Contenido | Notas |
+|---|---|---|---|
+| `iot/prototipo-convergente/led/command` | entrada (el LilyGO se suscribe) | `red` · `green` · `none`, texto plano | publicar **sin** `retain` (ver riesgos) |
+| `iot/prototipo-convergente/led/state` | salida (el LilyGO publica) | exactamente `red` · `green` · `none` | `retain=true`, QoS 0 |
+| `iot/prototipo-convergente/response` | entrada (sin cambios) | `true`/`false` → pulso de 2 s | comportamiento anterior intacto |
+| `iot/prototipo-convergente/rfid/events` | salida (sin cambios) | JSON de eventos RFID | intacto |
+
+Los cuatro son distintos entre sí (comprobado con `static_assert`), sin comodines, y **el LilyGO no se suscribe a `led/state`** (no hay eco).
+
+### Comandos manuales
+| Payload | Acción |
+|---|---|
+| `red` | GPIO19 HIGH, GPIO18 LOW; **sin límite de tiempo** |
+| `green` | GPIO18 HIGH, GPIO19 LOW; sin límite de tiempo |
+| `none` | ambos LOW |
+| cualquier otro | **ignorado**: no cambia GPIO, ni temporizador, ni publica estado (`[LED] Comando ignorado…`) |
+
+**Comparación**: por longitud y contenido exactos (sin asumir NUL final). Ni espacios, ni salto de línea, ni texto adicional (`red `, ` red`, `red` + `\n`, `redd` se rechazan). **Decisión de interpretación**: el enunciado pedía "comparar exactamente, sin distinguir mayúsculas"; se implementó **sin distinguir mayúsculas** (`RED`, `Red`, `red` valen). Si se prefiere solo minúsculas, basta cambiar `COMMAND_IGNORE_CASE` a `false` en `led_control.h` (una constante). Los pulsos `true`/`false` siguen **estrictamente en minúsculas**, como antes.
+
+Un payload válido de un tópico no sirve en el otro: `red` en `response` o `true` en `led/command` se ignoran.
+
+### Convivencia pulsos / manual (gana la última orden válida)
+- Un comando manual **cancela** cualquier temporizador de pulso: un pulso anterior **no puede apagar** un LED activado manualmente (probado con `static_assert`).
+- Un pulso (`true`/`false`) posterior a una orden manual la sustituye y, a los 2 s, deja **ambos apagados** (no vuelve al estado manual anterior): es el comportamiento anterior de los pulsos.
+- Un pulso durante otro pulso sigue reiniciando los 2 s.
+- Nunca hay ambos LEDs encendidos (al cambiar se apaga primero y luego se enciende).
+
+### Estado publicado (`led/state`)
+- Representa el estado **físico**: lo escribe `ledWrite()` justo al aplicar los GPIO (no la orden recibida); es el mismo texto para cualquier origen. No es una lectura del pin (`digitalRead`), sino el valor aplicado a la salida.
+- Se publica: **(a)** tras cada orden válida aplicada (manual o pulso; también si repite el mismo estado, como acuse); **(b)** cuando un pulso expira y los LEDs se apagan (así el valor retenido no queda obsoleto); **(c)** tras **cada** (re)conexión MQTT, con el estado **actual** (resincroniza Node-RED); **(d)** al arrancar: el primer estado publicado tras conectar es `none` (no se puede publicar antes de tener MQTT).
+- **No** se publica si la orden es inválida.
+- Si `publish()` falla se reintenta cada 1 s sin bloquear. `publish()` true = escrito en el socket; QoS 0, sin confirmación del broker.
+- **Comando recibido ≠ estado confirmado**: son tópicos y flujos separados. El callback solo valida y encola; `loop()` aplica los GPIO y actualiza el estado físico; `mqttTask` publica ese estado.
+- Si se aplican varios cambios muy seguidos (< 10 ms) puede publicarse solo el último; el tópico refleja siempre el estado actual.
+
+### Riesgos y limitaciones
+- **Comandos retenidos**: si Node-RED publica en `led/command` con `retain=true`, el broker lo reenviará en **cada reconexión** y se reaplicará. Publicar los comandos sin `retain`.
+- **Estado obsoleto si se apaga el LilyGO**: sin *Last Will* (no se cambió la conexión del ejemplo), si el dispositivo pierde energía el último estado retenido (p. ej. `red`) permanece aunque los LEDs ya estén apagados, hasta que vuelva a conectar y publique.
+- **Broker público sin autenticación**: cualquiera puede publicar comandos o leer/falsificar el estado.
+
+### Cómo probar desde MQTT Explorer
+1. **Conexión**: Host `broker.hivemq.com`, Port `1883`, Protocol `mqtt://`, **sin** TLS/encryption, sin usuario ni contraseña. En *Advanced* conviene suscribirse solo a `iot/prototipo-convergente/#` (el `#` global inunda el broker público).
+2. Con el LilyGO conectado verás en el árbol `iot/prototipo-convergente/led/state` = `none` (retenido) y la línea `Suscrito a …led/command` en su monitor.
+3. En el panel *Publish*: Topic `iot/prototipo-convergente/led/command`, formato **raw** (no JSON), QoS 0, **Retain desmarcado**:
+   - Payload `red` → GPIO19 HIGH / GPIO18 LOW; `led/state` pasa a `red`; permanece encendido.
+   - Payload `green` → GPIO18 HIGH / GPIO19 LOW; `led/state` = `green`.
+   - Payload `none` → ambos LOW; `led/state` = `none`.
+4. Pulsos: en `iot/prototipo-convergente/response` publicar `true` (verde 2 s) o `false` (rojo 2 s): `led/state` pasa a `green`/`red` y a los 2 s vuelve a `none`.
+5. Un payload inválido (`blue`, `red ` con espacio, vacío) no debe cambiar nada ni publicar estado.
+
+### Cómo suscribir Node-RED al estado
+- **Nodo `mqtt in`**: Server nuevo → Host `broker.hivemq.com`, Port `1883`, sin TLS, sin credenciales; Topic `iot/prototipo-convergente/led/state`; QoS `0`; Output **a String**. Conéctalo a un nodo `debug`. Al desplegar, recibirá de inmediato el **último estado retenido**; luego cada cambio. Un nodo `switch` sobre `msg.payload` (`red`/`green`/`none`) permite ramificar.
+- **Comandos**: nodo `inject` (payload tipo *string* `red`, `green` o `none`) → nodo `mqtt out` con el mismo Server, Topic `iot/prototipo-convergente/led/command`, QoS `0` y **Retain en `false`**.
+
+---
+
+## 13. Alerta SMS por ACCESO NO AUTORIZADO
+
+Estado: implementado y compilado; **ningún SMS enviado físicamente**. Detalle, limitaciones y prueba real: `PRUEBAS_SMS.md`.
+
+- **Regla (SIMULADA)**: un `false` **válido** en `iot/prototipo-convergente/response` genera una alerta SMS; `true` e inválidos no. Hoy ese booleano viene de un servicio aleatorio de demostración; se sustituirá por una decisión real de autorización.
+- **Reutiliza** TinyGSM 0.12.0 (`TinyGsmSim7080` incluye `sendSMS()` y `getGSMDateTime()`), el mismo objeto `modem`, la misma UART y la misma conexión; no hay segundo módem. Sin comandos AT propios.
+- **Reparto**: el callback MQTT solo decide y encola (`smsRequestAlert`); `processSms()` envía desde `mqttTask`, el único contexto que usa el módem, en cuanto la red celular está registrada (no necesita APN ni MQTT). `loop()` (UART, RFID, LEDs) nunca espera al SMS. El envío bloquea `mqttTask` hasta ~60 s: ese lapso no se publican eventos ni se procesan mensajes entrantes (quedan en cola) y el keepalive MQTT puede vencer (se reconecta solo).
+- **Configuración**: `LilyGoReceptor/sms_config.h` (`ALERT_PHONE_NUMBER`, línea 15, formato E.164; vacío = desactivado; inválido = error de compilación), `SMS_MIN_INTERVAL_MS` (5 min), `SMS_EPC_MAX_AGE_MS` (30 s), `SMS_REQUEST_MAX_AGE_MS` (10 min), `SMS_RETRY_PAUSE_MS` (30 s).
+- **Contenido** (ASCII, ≤ 160 caracteres): identificación, `ACCESO NO AUTORIZADO`, EPC de la última lectura RFID si fue hace ≤ 30 s (**heurística**: la respuesta no trae identificador del tag; se indica antigüedad y REAL/SIM), y fecha/hora **solo** si el reloj del módem está sincronizado con la red; nunca se inventan.
+- **Protección**: intervalo mínimo entre SMS (las omitidas se cuentan y se informan en el siguiente), un reintento si falla, caducidad de alertas pendientes, número **enmascarado** en los logs.
+- **Confirmación**: "aceptado" = el módem respondió `OK`; **no** prueba la entrega al teléfono (sin informe de entrega).
+- **Riesgo**: el broker es público; cualquiera que publique `false` en `response` puede disparar el SMS (limitado por el intervalo).

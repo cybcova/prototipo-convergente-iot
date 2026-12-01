@@ -30,6 +30,15 @@ static_assert(eq(MQTT_TOPIC_EVENTS, "iot/prototipo-convergente/rfid/events"), "t
 static_assert(!eq(MQTT_TOPIC_RESPONSE, MQTT_TOPIC_EVENTS), "suscripcion != publicacion (no se reciben los propios eventos)");
 static_assert(!has(MQTT_TOPIC_RESPONSE, '+') && !has(MQTT_TOPIC_RESPONSE, '#'), "suscripcion exacta, sin comodines");
 
+// ---- Tópicos del control manual de LEDs ----
+static_assert(eq(MQTT_TOPIC_LED_COMMAND, "iot/prototipo-convergente/led/command"), "topico de comandos pedido");
+static_assert(eq(MQTT_TOPIC_LED_STATE, "iot/prototipo-convergente/led/state"), "topico de estado pedido");
+static_assert(!eq(MQTT_TOPIC_LED_COMMAND, MQTT_TOPIC_LED_STATE), "comando != estado");
+static_assert(!eq(MQTT_TOPIC_LED_COMMAND, MQTT_TOPIC_RESPONSE) && !eq(MQTT_TOPIC_LED_STATE, MQTT_TOPIC_RESPONSE), "no reutilizan response");
+static_assert(!eq(MQTT_TOPIC_LED_COMMAND, MQTT_TOPIC_EVENTS) && !eq(MQTT_TOPIC_LED_STATE, MQTT_TOPIC_EVENTS), "no reutilizan el RFID");
+static_assert(!has(MQTT_TOPIC_LED_COMMAND, '+') && !has(MQTT_TOPIC_LED_COMMAND, '#'), "suscripcion exacta, sin comodines");
+static_assert(!has(MQTT_TOPIC_LED_STATE, '+') && !has(MQTT_TOPIC_LED_STATE, '#'), "publicacion sin comodines");
+
 // ---- Vacío / texto / JSON ----
 static_assert(classify(nullptr, 0) == Kind::EMPTY, "nulo");
 static_assert(classify(nullptr, 5) == Kind::EMPTY, "puntero nulo");

@@ -129,3 +129,44 @@ Diseño: `DISENO_MQTT_RFID.md` §11. **No probada con LEDs ni broker.**
 
 ## Resultados en hardware (LEDs)
 _Pendiente de ejecutar._
+
+---
+
+# Control manual de LEDs (`led/command` → `led/state`)
+
+Diseño: `DISENO_MQTT_RFID.md` §12. **No probado con LEDs, módem ni broker.**
+
+## Ejecutado (local, `bash tests/run_checks.sh`)
+| Categoría | Prueba | Resultado |
+|---|---|---|
+| Compilación | `LilyGoReceptor` (314 804 B, 25 836 B RAM estática), 0 advertencias | PASA |
+| Tópicos | `led/command` y `led/state` exactos; distintos entre sí y de `response` y `rfid/events`; sin comodines | PASA (`static_assert`) |
+| Lógica | Comandos `red`/`green`/`none`: minúsculas y otras mayúsculas válidas; prefijos, extras, espacios, salto de línea, `true`/`false`, vacío y puntero nulo → inválidos; la longitud manda, no el NUL; los pulsos siguen estrictos en minúsculas | PASA |
+| Lógica | `red`→(GPIO19 HIGH, GPIO18 LOW), `green`→(GPIO18 HIGH, GPIO19 LOW), `none`→ambos LOW | PASA |
+| Lógica | **Un comando manual no caduca** a los 2 s ni a 10 min ni al desbordar `millis()` | PASA |
+| Lógica | **Un pulso anterior no apaga un LED activado manualmente**; `none` durante un pulso cancela el temporizador | PASA |
+| Lógica | Un pulso posterior a lo manual lo sustituye y termina en ambos apagados; el reinicio de pulsos sigue igual | PASA |
+| Lógica | Órdenes inválidas no cambian nada; nunca ambos encendidos en secuencias mezcladas | PASA |
+| Lógica | El nombre publicado (`red`/`green`/`none`) se deriva de lo aplicado a los GPIO para toda secuencia mezclada | PASA |
+| Revisión de código | Suscripción a **ambos** tópicos justo después de `mqttConnect()` y en cada reconexión (`mqttSubscribed=false` y `ledStateResync=true` mientras `!mqtt.connected()`); reintento si falla | PASA |
+| Revisión de código | El callback despacha por tópico, solo valida y encola; `loop()` aplica GPIO; `mqttTask` publica el estado; sin `delay()` | PASA |
+| Revisión de código | `led/state` se publica con `retain=true` y solo con los textos `red`/`green`/`none`; no se publica con órdenes inválidas; se republica tras reconectar | PASA |
+| Revisión de código | Publicación RFID, suscripción a `response`, visualización de mensajes, conectividad y credenciales intactas | PASA |
+| Archivos intocados | `Ejemplos`, `EmisorC6`, `CoordinadorC6` | PASA (`git status`) |
+
+Incidencia durante el desarrollo: el preprocesador de Arduino colocó un prototipo antes de un `enum` nuevo (error de compilación); se resolvió usando `uint8_t` en la firma.
+
+## Pendiente (requiere LilyGO, LEDs y broker)
+Procedimiento con MQTT Explorer y Node-RED: `DISENO_MQTT_RFID.md` §12.
+1. Arranque: ambos LEDs apagados; tras conectar, `led/state` = `none` (retenido).
+2. `red`, `green`, `none` desde MQTT Explorer: GPIO y `led/state` correctos; **comprobar con el LED** que `red`/`green` siguen encendidos pasados 2 s (y varios minutos).
+3. **Manual vs. pulso**: `true` y a los ~1 s `red`: el rojo debe quedar encendido (el temporizador del pulso no debe apagarlo). `red` y luego `true`: verde 2 s y después ambos apagados; `led/state` = `green` y luego `none`.
+4. Inválidos (`blue`, `red ` con espacio, vacío): sin cambios y sin publicar estado. Comprobar también la regla de mayúsculas (`RED`).
+5. **Retenido**: suscribir un cliente nuevo a `led/state` (o desplegar Node-RED) y confirmar que recibe el último estado al instante.
+6. **Reconexión**: cortar la red celular, provocar un cambio (un pulso o, tras restablecer, un comando manual) y confirmar que tras reconectar aparece `Suscrito a …` para **ambos** tópicos y que `led/state` coincide con el estado real.
+7. **No bloqueo**: con eventos RFID/simulados fluyendo, comprobar que siguen apareciendo `[EVENTO RFID]`, ACK y `[MQTT] Publicado…` mientras se mandan comandos.
+8. Probar un comando publicado con `retain` (solo para confirmar el riesgo documentado) y limpiarlo con un mensaje vacío retenido.
+9. Registrar resultados.
+
+## Resultados en hardware (control manual)
+_Pendiente de ejecutar._
